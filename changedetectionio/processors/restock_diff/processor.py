@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from .. import difference_detection_processor
 from ..exceptions import ProcessorException
 from . import Restock
@@ -120,6 +122,55 @@ def get_itemprop_availability(html_content) -> Restock:
                     value['availability'] = _search_prop_by_value([match.value], "product:availability")
                 if not value.get('currency'):
                     value['currency'] = _search_prop_by_value([match.value], "price:currency")
+
+        # Third, if we still dont have a price, try to find it in the HTML
+        if not value.get('price') or not value.get('availability'):
+            import bs4
+
+            tags = ['span', 'div', 'p']
+            soup = bs4.BeautifulSoup(html_content, 'html.parser')
+            prices = set(filter(lambda x: any(c.isdigit() for c in x),
+                                filter(lambda x: x.strip(), map(lambda x: x.text,
+                                                                soup.select(
+                                                                    "span[class*='price']")))))
+
+            if not value.get('price') and prices:
+                value['price'] = prices.pop()
+
+            # currency
+            currency_select = ",".join(
+                map(lambda x: f"{x}[class*='currency']", tags))
+            currencies = list(filter(lambda x: x.strip(), map(lambda x: x.text,
+                                                              soup.select(
+                                                                  currency_select))))
+            if not value.get('currency') and currencies:
+                value['currency'] = currencies[0]
+
+            # extract currency from price
+            if not value.get('currency') and value.get('price'):
+                value['currency'] = re.sub(r'(?i)[0-9]', '',
+                                           value.get('price')).strip()
+                value['price'] = re.sub(r'(?i)[^0-9]', '',
+                                        value.get('price')).strip()
+
+            # availability
+            if not value.get('availability'):
+                availability_classes = ['availability', 'stock', 'inventory']
+                availability_select = []
+                for tag in tags:
+                    for cls in availability_classes:
+                        availability_select.append(f"{tag}[class*='{cls}']")
+
+                availability = soup.select(",".join(availability_select))
+                if availability:
+                    value['availability'] = availability[0].text.strip()
+
+                not_available_select = ",".join(map(lambda
+                                                        x: f"{x}[class*='out_of_stock'],{x}[class*='outofstock'],{x}[class*='sold_out'],{x}[class*='unavailable'],{x}[class*='out-of-stock']",
+                                                    tags))
+                if soup.select_one(not_available_select) is not None:
+                    value['availability'] = 'out of stock'
+
     logger.trace(f"Processed with Extruct in {time.time()-now:.3f}s")
 
     return value
