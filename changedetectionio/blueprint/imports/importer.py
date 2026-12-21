@@ -1,9 +1,31 @@
 from abc import abstractmethod
+import re
 import time
 from wtforms import ValidationError
 from loguru import logger
+from flask_babel import gettext
 
 from changedetectionio.forms import validate_url
+
+# A jinja2 block in a watch URL can legitimately contain spaces
+# (eg. "https://example.com/?date={% now 'utc', '%d' %}"), so the space that separates
+# the URL from its tags can only be one that sits OUTSIDE of such a block.
+JINJA2_BLOCK_PATTERN = re.compile(r'\{%.*?%\}|\{\{.*?\}\}', re.DOTALL)
+
+
+def split_url_and_tags(line):
+    """Split a "<url> <tags>" import line on the first space outside any jinja2 block.
+
+    Returns (url, tags), tags is "" when the line has no separating space.
+    """
+    # Blank out the jinja2 blocks so their spaces can't be mistaken for the separator,
+    # keeping the length the same so the offset still maps back to the original line.
+    masked = JINJA2_BLOCK_PATTERN.sub(lambda m: '_' * len(m.group(0)), line)
+    idx = masked.find(' ')
+    if idx == -1:
+        return line, ""
+
+    return line[:idx], line[idx + 1:]
 
 
 class Importer():
@@ -16,6 +38,7 @@ class Importer():
         self.good = 0
         self.remaining_data = []
         self.import_profile = None
+        self.limit_reported = False
 
     @abstractmethod
     def run(self,
@@ -23,6 +46,21 @@ class Importer():
             flash,
             datastore):
         pass
+
+    def watch_limit_hit(self, datastore, flash):
+        """True once PAGE_WATCH_LIMIT leaves no room - the caller must then stop importing.
+
+        Asked before each add_watch() so the limit is reported once for the whole file.
+        add_watch() would otherwise flash the same error again for every remaining row.
+        """
+        if not datastore.watch_limit_reached():
+            return False
+
+        if not self.limit_reported:
+            self.limit_reported = True
+            flash(datastore.watch_limit_message(), 'error')
+
+        return True
 
 
 class import_url_list(Importer):
@@ -36,14 +74,18 @@ class import_url_list(Importer):
             processor=None
             ):
 
+        from changedetectionio.pluggy_interface import processor_for_url
+        from changedetectionio.processors import get_default_processor
+        default_processor = get_default_processor()
+
         urls = data.split("\n")
         good = 0
         now = time.time()
 
         if (len(urls) > 5000):
-            flash("Importing 5,000 of the first URLs from your list, the rest can be imported again.")
+            flash(gettext("Importing 5,000 of the first URLs from your list, the rest can be imported again."))
 
-        for url in urls:
+        for idx, url in enumerate(urls):
             url = url.strip()
             if not len(url):
                 continue
@@ -51,17 +93,24 @@ class import_url_list(Importer):
             tags = ""
 
             # 'tags' should be a csv list after the URL
-            if ' ' in url:
-                url, tags = url.split(" ", 1)
+            url, tags = split_url_and_tags(url)
 
             # Flask wtform validators wont work with basic auth, use validators package
             # Up to 5000 per batch so we dont flood the server
             # @todo validators.url will fail when you add your own IP etc
             if len(url) and 'http' in url.lower() and good < 5000:
+                if self.watch_limit_hit(datastore, flash):
+                    # Hand back every line we didn't get to (originals, tags included) so they
+                    # land in the textarea to retry once there's room
+                    self.remaining_data.extend(u.strip() for u in urls[idx:] if u.strip())
+                    break
+
                 extras = None
                 if processor:
-                    extras = {'processor': processor}
-                new_uuid = datastore.add_watch(url=url.strip(), tag=tags, write_to_disk_now=False, extras=extras)
+                    # There is one choice for the whole list, so when that is still the default a plugin may know better for some
+                    suggested = processor_for_url(url, datastore) if processor == default_processor else None
+                    extras = {'processor': suggested or processor}
+                new_uuid = datastore.add_watch(url=url.strip(), tag=tags, save_immediately=False, extras=extras)
 
                 if new_uuid:
                     # Straight into the queue.
@@ -74,7 +123,7 @@ class import_url_list(Importer):
                 self.remaining_data = []
             self.remaining_data.append(url)
 
-        flash("{} Imported from list in {:.2f}s, {} Skipped.".format(good, time.time() - now, len(self.remaining_data)))
+        flash(gettext("{count} Imported from list in {duration}s, {skipped_count} Skipped.").format(count=good, duration=f"{time.time() - now:.2f}", skipped_count=len(self.remaining_data)))
 
 
 class import_distill_io_json(Importer):
@@ -94,11 +143,11 @@ class import_distill_io_json(Importer):
         try:
             data = json.loads(data.strip())
         except json.decoder.JSONDecodeError:
-            flash("Unable to read JSON file, was it broken?", 'error')
+            flash(gettext("Unable to read JSON file, was it broken?"), 'error')
             return
 
         if not data.get('data'):
-            flash("JSON structure looks invalid, was it broken?", 'error')
+            flash(gettext("JSON structure looks invalid, was it broken?"), 'error')
             return
 
         for d in data.get('data'):
@@ -106,10 +155,13 @@ class import_distill_io_json(Importer):
             extras = {'title': d.get('name', None)}
 
             if len(d['uri']) and good < 5000:
+                if self.watch_limit_hit(datastore, flash):
+                    break
+
                 try:
                     # @todo we only support CSS ones at the moment
                     if d_config['selections'][0]['frames'][0]['excludes'][0]['type'] == 'css':
-                        extras['subtractive_selectors'] = d_config['selections'][0]['frames'][0]['excludes'][0]['expr']
+                        extras['subtractive_selectors'] = [d_config['selections'][0]['frames'][0]['excludes'][0]['expr']]
                 except KeyError:
                     pass
                 except IndexError:
@@ -128,14 +180,14 @@ class import_distill_io_json(Importer):
                 new_uuid = datastore.add_watch(url=d['uri'].strip(),
                                                tag=",".join(d.get('tags', [])),
                                                extras=extras,
-                                               write_to_disk_now=False)
+                                               save_immediately=False)
 
                 if new_uuid:
                     # Straight into the queue.
                     self.new_uuids.append(new_uuid)
                     good += 1
 
-        flash("{} Imported from Distill.io in {:.2f}s, {} Skipped.".format(len(self.new_uuids), time.time() - now, len(self.remaining_data)))
+        flash(gettext("{count} Imported from Distill.io in {duration}s, {skipped_count} Skipped.").format(count=len(self.new_uuids), duration=f"{time.time() - now:.2f}", skipped_count=len(self.remaining_data)))
 
 
 class import_xlsx_wachete(Importer):
@@ -156,18 +208,27 @@ class import_xlsx_wachete(Importer):
             wb = load_workbook(data)
         except Exception as e:
             # @todo correct except
-            flash("Unable to read export XLSX file, something wrong with the file?", 'error')
+            flash(gettext("Unable to read export XLSX file, something wrong with the file?"), 'error')
             return
 
-        row_id = 2
-        for row in wb.active.iter_rows(min_row=row_id):
+        # Column titles of the first row, a column without one is left out
+        column_titles = {}
+        for header in next(wb.active.iter_rows(min_row=1, max_row=1), []):
+            title = str(header.value).strip().lower() if header.value is not None else ''
+            if title:
+                column_titles[header.column] = title
+
+        for row_id, row in enumerate(wb.active.iter_rows(min_row=2), start=2):
             try:
                 extras = {}
                 data = {}
                 for cell in row:
-                    if not cell.value:
+                    if cell.value is None:
                         continue
-                    column_title = wb.active.cell(row=1, column=cell.column).value.strip().lower()
+                    column_title = column_titles.get(cell.column)
+                    if not column_title:
+                        # Nothing says what this cell is, don't lose the whole row over it
+                        continue
                     data[column_title] = cell.value
 
                 # Forced switch to webdriver/playwright/etc
@@ -196,26 +257,26 @@ class import_xlsx_wachete(Importer):
                         validate_url(data.get('url'))
                     except ValidationError as e:
                         logger.error(f">> Import URL error {data.get('url')} {str(e)}")
-                        flash(f"Error processing row number {row_id}, URL value was incorrect, row was skipped.", 'error')
+                        flash(gettext("Error processing row number {}, URL value was incorrect, row was skipped.").format(row_id), 'error')
                         # Don't bother processing anything else on this row
                         continue
+
+                    if self.watch_limit_hit(datastore, flash):
+                        break
 
                     new_uuid = datastore.add_watch(url=data['url'].strip(),
                                                    extras=extras,
                                                    tag=data.get('folder'),
-                                                   write_to_disk_now=False)
+                                                   save_immediately=False)
                     if new_uuid:
                         # Straight into the queue.
                         self.new_uuids.append(new_uuid)
                         good += 1
             except Exception as e:
                 logger.error(e)
-                flash(f"Error processing row number {row_id}, check all cell data types are correct, row was skipped.", 'error')
-            else:
-                row_id += 1
+                flash(gettext("Error processing row number {}, check all cell data types are correct, row was skipped.").format(row_id), 'error')
 
-        flash(
-            "{} imported from Wachete .xlsx in {:.2f}s".format(len(self.new_uuids), time.time() - now))
+        flash(gettext("{count} imported from Wachete .xlsx in {duration}s").format(count=len(self.new_uuids), duration=f"{time.time() - now:.2f}"))
 
 
 class import_xlsx_custom(Importer):
@@ -236,15 +297,15 @@ class import_xlsx_custom(Importer):
             wb = load_workbook(data)
         except Exception as e:
             # @todo correct except
-            flash("Unable to read export XLSX file, something wrong with the file?", 'error')
+            flash(gettext("Unable to read export XLSX file, something wrong with the file?"), 'error')
             return
 
         # @todo cehck atleast 2 rows, same in other method
         from changedetectionio.forms import validate_url
-        row_i = 1
+        row_i = 0
 
         try:
-            for row in wb.active.iter_rows():
+            for row_i, row in enumerate(wb.active.iter_rows(), start=1):
                 url = None
                 tags = None
                 extras = {}
@@ -265,7 +326,7 @@ class import_xlsx_custom(Importer):
                             validate_url(url)
                         except ValidationError as e:
                             logger.error(f">> Import URL error {url} {str(e)}")
-                            flash(f"Error processing row number {row_i}, URL value was incorrect, row was skipped.", 'error')
+                            flash(gettext("Error processing row number {}, URL value was incorrect, row was skipped.").format(row_i), 'error')
                             # Don't bother processing anything else on this row
                             url = None
                             break
@@ -284,19 +345,19 @@ class import_xlsx_custom(Importer):
 
                 # At minimum a URL is required.
                 if url:
+                    if self.watch_limit_hit(datastore, flash):
+                        break
+
                     new_uuid = datastore.add_watch(url=url,
                                                    extras=extras,
                                                    tag=tags,
-                                                   write_to_disk_now=False)
+                                                   save_immediately=False)
                     if new_uuid:
                         # Straight into the queue.
                         self.new_uuids.append(new_uuid)
                         good += 1
         except Exception as e:
             logger.error(e)
-            flash(f"Error processing row number {row_i}, check all cell data types are correct, row was skipped.", 'error')
-        else:
-            row_i += 1
+            flash(gettext("Error processing row number {}, check all cell data types are correct, row was skipped.").format(row_i), 'error')
 
-        flash(
-            "{} imported from custom .xlsx in {:.2f}s".format(len(self.new_uuids), time.time() - now))
+        flash(gettext("{count} imported from custom .xlsx in {duration}s").format(count=len(self.new_uuids), duration=f"{time.time() - now:.2f}"))

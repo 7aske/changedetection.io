@@ -62,15 +62,12 @@
             const textContent = $pre.text();
             const lines = textContent.split(/\r?\n/); // Handles both \n and \r\n line endings
 
-            // Build a map of line numbers to styles
-            const lineStyles = {};
+            // Build a map of line numbers to their configuration index
+            const lineConfigIndex = {};
 
-            configurations.forEach(config => {
-                const {color, lines: lineNumbers} = config;
-                lineNumbers.forEach(lineNumber => {
-                    lineStyles[lineNumber] = color;
-                });
-            });
+            configurations.forEach((config, index) =>
+                config.lines.forEach(lineNumber => lineConfigIndex[lineNumber] = index)
+            );
 
             // Function to escape HTML characters
             function escapeHtml(text) {
@@ -83,11 +80,12 @@
             const processedLines = lines.map((line, index) => {
                 const lineNumber = index + 1; // Line numbers start at 1
                 const escapedLine = escapeHtml(line);
-                const color = lineStyles[lineNumber];
+                const configIndex = lineConfigIndex[lineNumber];
 
-                if (color) {
+                if (configIndex !== undefined) {
+                    const config = configurations[configIndex];
                     // Wrap the line in a span with inline style
-                    return `<span style="background-color: ${color}">${escapedLine}</span>`;
+                    return `<span title="${config.title}" style="background-color: ${config.color}">${escapedLine}</span>`;
                 } else {
                     return escapedLine;
                 }
@@ -100,6 +98,7 @@
             $pre.html(newContent);
         });
     };
+
     $.fn.miniTabs = function (tabsConfig, options) {
         const settings = {
             tabClass: 'minitab',
@@ -164,12 +163,18 @@
 
 
 
+// How faded a setting is while it is not in use, one value for the whole UI (see :root in _variables.scss)
+const SETTING_NOT_IN_USE_OPACITY = 'var(--opacity-setting-not-in-use)';
+
+// (A page that shares the script but does not have the checkbox is left alone: watch-settings.js is on the
+// group edit page too, which has no "use global settings" checkbox. It used to stop the rest of that script.)
 function toggleOpacity(checkboxSelector, fieldSelector, inverted) {
     const checkbox = document.querySelector(checkboxSelector);
+    if (!checkbox) return;
     const fields = document.querySelectorAll(fieldSelector);
 
     function updateOpacity() {
-        const opacityValue = !checkbox.checked ? (inverted ? 0.6 : 1) : (inverted ? 1 : 0.6);
+        const opacityValue = !checkbox.checked ? (inverted ? SETTING_NOT_IN_USE_OPACITY : 1) : (inverted ? 1 : SETTING_NOT_IN_USE_OPACITY);
         fields.forEach(field => {
             field.style.opacity = opacityValue;
         });
@@ -180,8 +185,28 @@ function toggleOpacity(checkboxSelector, fieldSelector, inverted) {
     checkbox.addEventListener('change', updateOpacity);
 }
 
+// Radio-group counterpart of toggleOpacity: fields are full opacity only while the named
+// radio group sits on activeValue, otherwise greyed out. Used by the tag AI/LLM tab, where a
+// ternary (On / Off / Leave it to each watch) decides whether the prompts below apply.
+function toggleOpacityByRadioValue(radioName, activeValue, fieldSelector) {
+    const radios = document.querySelectorAll(`input[type="radio"][name="${radioName}"]`);
+    const fields = document.querySelectorAll(fieldSelector);
+
+    function updateOpacity() {
+        const active = Array.from(radios).some(radio => radio.checked && radio.value === activeValue);
+        fields.forEach(field => {
+            field.style.opacity = active ? 1 : SETTING_NOT_IN_USE_OPACITY;
+        });
+    }
+
+    // Initial setup
+    updateOpacity();
+    radios.forEach(radio => radio.addEventListener('change', updateOpacity));
+}
+
 function toggleVisibility(checkboxSelector, fieldSelector, inverted) {
     const checkbox = document.querySelector(checkboxSelector);
+    if (!checkbox) return;
     const fields = document.querySelectorAll(fieldSelector);
 
     function updateOpacity() {

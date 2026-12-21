@@ -15,18 +15,7 @@ body.checking-now {
   left: 0;
   padding: 5px;
   position: fixed;
-}
-
-#post-list-buttons {
-  #post-list-with-errors.has-error {
-    display: inline-block !important;
-  }
-  #post-list-mark-views.has-unviewed {
-    display: inline-block !important;
-  }
-  #post-list-unread.has-unviewed {
-    display: inline-block !important;
-  }
+  z-index: 100;
 }
 
 

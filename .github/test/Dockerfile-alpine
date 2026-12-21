@@ -7,6 +7,8 @@ ENV PYTHONUNBUFFERED=1
 
 COPY requirements.txt /requirements.txt
 
+ARG TARGETPLATFORM
+
 RUN \
  apk add --update --no-cache --virtual=build-dependencies \
     build-base \
@@ -27,10 +29,28 @@ RUN \
     file \
     nodejs \
     poppler-utils \
-    python3 && \
-  echo "**** pip3 install test of changedetection.io ****" && \
-  python3 -m venv /lsiopy  && \
-  pip install -U pip wheel setuptools && \
-  pip install -U --no-cache-dir --find-links https://wheel-index.linuxserver.io/alpine-3.22/ -r /requirements.txt && \
+    python3 \
+    glib \
+    libsm \
+    libxext \
+    libxrender && \
+  case "$TARGETPLATFORM" in \
+    linux/arm/v7|linux/arm/v8) \
+      echo "INFO: Skipping py3-opencv on $TARGETPLATFORM (using pixelmatch fallback)" \
+      ;; \
+    *) \
+      apk add --update --no-cache py3-opencv || echo "WARN: py3-opencv install failed, using pixelmatch fallback" \
+      ;; \
+  esac && \
+  echo "**** uv install test of changedetection.io ****" && \
+  python3 -m venv /lsiopy && \
+  /lsiopy/bin/pip install --no-cache-dir 'uv~=0.9' && \
+  echo 'changedetection.io' > /tmp/uv-excludes.txt && \
+  /lsiopy/bin/uv pip install \
+    --no-cache \
+    --python /lsiopy/bin/python \
+    --find-links https://wheel-index.linuxserver.io/alpine-3.22/ \
+    --excludes /tmp/uv-excludes.txt \
+    -r /requirements.txt && \
   apk del --purge \
     build-dependencies

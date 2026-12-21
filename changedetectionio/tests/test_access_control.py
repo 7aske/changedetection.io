@@ -1,8 +1,10 @@
 from .util import live_server_setup, wait_for_all_checks
 from flask import url_for
+from changedetectionio import __version__
+import re
 import time
 
-def test_check_access_control(app, client, live_server):
+def test_check_access_control(app, client, live_server, measure_memory_usage, datastore_path):
     # Still doesnt work, but this is closer.
    #  live_server_setup(live_server) # Setup on conftest per function
 
@@ -19,16 +21,12 @@ def test_check_access_control(app, client, live_server):
         )
 
         assert b"1 Imported" in res.data
-        time.sleep(3)
         # causes a 'Popped wrong request context.' error when client. is accessed?
-        #wait_for_all_checks(client)
+        wait_for_all_checks(client)
 
-        res = c.get(url_for("ui.form_watch_checknow"), follow_redirects=True)
+        res = c.post(url_for("ui.form_watch_checknow"), follow_redirects=True)
         assert b'Queued 1 watch for rechecking.' in res.data
-
-        time.sleep(3)
-        # causes a 'Popped wrong request context.' error when client. is accessed?
-        #wait_for_all_checks(client)
+        wait_for_all_checks(client)
 
 
         # Enable password check and diff page access bypass
@@ -47,10 +45,38 @@ def test_check_access_control(app, client, live_server):
         res = c.get(url_for("watchlist.index"), follow_redirects=True)
         # Should be logged out
         assert b"Login" in res.data
+        # The login page must not leak the running version via the static asset cache-busters (#2190)
+        assert not re.search(rb'\?v(?:er)?=' + re.escape(__version__.encode()), res.data)
 
         # The diff page should return something valid when logged out
-        res = c.get(url_for("ui.ui_views.diff_history_page", uuid="first"))
+        res = c.get(url_for("ui.ui_diff.diff_history_page", uuid="first"))
         assert b'Random content' in res.data
+
+        # GHSA-vwgh-2hvh-4xm5: shared_diff_access only covers the read-only
+        # diff page — the extract endpoints (which run an attacker-supplied
+        # regex against history and write a CSV to disk) must still require
+        # auth even when the share flag is enabled.
+        res = c.get(url_for("ui.ui_diff.diff_history_page_extract_GET", uuid="first"))
+        assert res.status_code == 302, "Extract form GET must redirect to login for anonymous users"
+        assert b'/login' in res.data or b'login' in res.headers.get('Location', '').encode()
+
+        res = c.post(
+            url_for("ui.ui_diff.diff_history_page_extract_POST", uuid="first"),
+            data={"extract_regex": ".*", "extract_submit_button": "Extract as CSV"},
+        )
+        assert res.status_code == 302, "Extract POST must redirect to login for anonymous users"
+        assert b'login' in res.headers.get('Location', '').encode()
+
+        # But sub-resources the diff page legitimately loads should still pass the gate.
+        # download_patch is linked from diff.html — anonymous viewers must be able to fetch it.
+        # (We don't care about the body here, just that auth doesn't block it.)
+        res = c.get(url_for("ui.ui_diff.download_patch", uuid="first"))
+        assert res.status_code != 302, "download_patch must be reachable for shared diff viewers"
+
+        # processor_asset (used for screenshots embedded in image_ssim_diff watches) must also be reachable.
+        # For a text watch the processor has no such asset so 404 is fine — what matters is no auth redirect.
+        res = c.get(url_for("ui.ui_diff.processor_asset", uuid="first", asset_name="before"))
+        assert res.status_code != 302, "processor_asset must be reachable for shared diff viewers"
 
         # access to assets should work (check_authentication)
         res = c.get(url_for('static_content', group='js', filename='jquery-3.6.0.min.js'))
@@ -72,7 +98,7 @@ def test_check_access_control(app, client, live_server):
             follow_redirects=True
         )
 
-        assert b"LOG OUT" not in res.data
+        assert b"/logout" not in res.data
         assert b"Incorrect password" in res.data
 
 
@@ -88,8 +114,7 @@ def test_check_access_control(app, client, live_server):
             follow_redirects=True
         )
 
-        # Yes we are correctly logged in
-        assert b"LOG OUT" in res.data
+        assert b"/logout" in res.data
 
         # 598 - Password should be set and not accidently removed
         res = c.post(
@@ -100,7 +125,7 @@ def test_check_access_control(app, client, live_server):
             follow_redirects=True
         )
 
-        res = c.get(url_for("logout"),
+        res = c.post(url_for("logout"),
             follow_redirects=True)
 
         assert b"Login" in res.data
@@ -122,15 +147,14 @@ def test_check_access_control(app, client, live_server):
         )
 
         # Yes we are correctly logged in
-        assert b"LOG OUT" in res.data
+        assert b"/logout" in res.data
 
         res = c.get(url_for("settings.settings_page"))
 
-        # Menu should be available now
-        assert b"SETTINGS" in res.data
-        assert b"BACKUP" in res.data
-        assert b"IMPORT" in res.data
-        assert b"LOG OUT" in res.data
+        # Menu should be available now (Settings/Import moved to sidebar-nav.html as translated mixed-case strings)
+        assert b"Settings" in res.data
+        assert b"Import" in res.data
+        assert b"/logout" in res.data
         assert b"time_between_check-minutes" in res.data
         assert b"fetch_backend" in res.data
 
@@ -147,7 +171,7 @@ def test_check_access_control(app, client, live_server):
             follow_redirects=True,
         )
         assert b"Password protection removed." in res.data
-        assert b"LOG OUT" not in res.data
+        assert b"/logout" not in res.data
 
         ############################################################
         # Be sure a blank password doesnt setup password protection
@@ -186,5 +210,5 @@ def test_check_access_control(app, client, live_server):
         assert res.status_code == 403
 
         # The diff page should return something valid when logged out
-        res = c.get(url_for("ui.ui_views.diff_history_page", uuid="first"))
+        res = c.get(url_for("ui.ui_diff.diff_history_page", uuid="first"))
         assert b'Random content' not in res.data
